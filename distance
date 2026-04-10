@@ -1,0 +1,147 @@
+library(tidyverse)
+
+# =========================
+# 1) Inputs
+# =========================
+
+church_raw <- read_csv("~/Desktop/church_directory.csv", show_col_types = F)
+zips_raw    <- read_csv("~/Desktop/uszips.csv", show_col_types = F)
+
+church_lat <- 39.692724
+church_lng <- -84.191001
+
+# Radius thresholds in miles
+radius_50 <- 50
+radius_75 <- 75
+
+# =========================
+# 2) Helper function
+# =========================
+# Haversine distance in miles
+haversine_miles <- function(lat1, lon1, lat2, lon2) {
+        r <- 3958.7613  # Earth radius in miles
+        
+        to_rad <- pi / 180
+        
+        lat1 <- lat1 * to_rad
+        lon1 <- lon1 * to_rad
+        lat2 <- lat2 * to_rad
+        lon2 <- lon2 * to_rad
+        
+        dlat <- lat2 - lat1
+        dlon <- lon2 - lon1
+        
+        a <- sin(dlat / 2)^2 +
+                cos(lat1) * cos(lat2) * sin(dlon / 2)^2
+        
+        c <- 2 * asin(pmin(1, sqrt(a)))
+        
+        r * c
+}
+
+# =========================
+# 3) Clean data
+# =========================
+
+# Keep one row per family unit
+church_families <- church_raw %>%
+        distinct(FamilyID, .keep_all = TRUE) %>%
+        mutate(
+                # Clean all postal fields first
+                across(
+                        c(DefaultPostalCode, StreetPostalCode, MailPostalCode),
+                        ~ na_if(str_trim(as.character(.x)), "")
+                ),
+                
+                # Pick best available postal code
+                postal_raw = coalesce(DefaultPostalCode, StreetPostalCode, MailPostalCode),
+                
+                # Extract first valid 5-digit ZIP from anything (ZIP+4, text, etc.)
+                zip5 = str_extract(postal_raw, "\\b\\d{5}\\b"),
+                
+                # Ensure consistent formatting
+                zip5 = str_pad(zip5, 5, pad = "0")
+        )
+
+# Clean ZIP reference table
+zips <- zips_raw %>%
+        transmute(
+                zip5 = str_pad(as.character(zip), width = 5, side = "left", pad = "0"),
+                zip_lat = lat,
+                zip_lng = lng
+        ) %>%
+        distinct(zip5, .keep_all = TRUE)
+
+# =========================
+# 4) Join ZIP coordinates and calculate distance
+# =========================
+
+family_distance <- church_families %>%
+        left_join(zips, by = "zip5") %>%
+        mutate(
+                distance_miles = if_else(
+                        !is.na(zip_lat) & !is.na(zip_lng),
+                        haversine_miles(church_lat, church_lng, zip_lat, zip_lng),
+                        NA_real_
+                ),
+                within_50 = !is.na(distance_miles) & distance_miles <= radius_50,
+                within_75 = !is.na(distance_miles) & distance_miles <= radius_75
+        )
+
+# =========================
+# 5) Summary counts
+# =========================
+
+summary_counts <- family_distance %>%
+        summarise(
+                total_family_units = n(),
+                matched_zip_family_units = sum(!is.na(distance_miles)),
+                unmatched_zip_family_units = sum(is.na(distance_miles)),
+                family_units_within_50_miles = sum(within_50, na.rm = TRUE),
+                family_units_within_75_miles = sum(within_75, na.rm = TRUE),
+                family_units_50_to_75_miles = sum(distance_miles > 50 & distance_miles <= 75, na.rm = TRUE),
+                family_units_over_75_miles = sum(distance_miles > 75, na.rm = TRUE)
+        )
+
+print(summary_counts)
+
+# =========================
+# 6) Optional distance bands
+# =========================
+
+distance_bands <- family_distance %>%
+        mutate(
+                distance_band = case_when(
+                        is.na(distance_miles)              ~ "Missing ZIP / unmatched ZIP",
+                        distance_miles <= 25               ~ "0-25 miles",
+                        distance_miles <= 50               ~ "25-50 miles",
+                        distance_miles <= 75               ~ "50-75 miles",
+                        distance_miles <= 100              ~ "75-100 miles",
+                        TRUE                               ~ "100+ miles"
+                )
+        ) %>%
+        count(distance_band, sort = FALSE)
+
+print(distance_bands)
+
+# =========================
+# 7) Export of detailed family-level file
+# =========================
+
+family_distance_export <- family_distance %>%
+        select(
+                FamilyID,
+                PrimaryContactFirstName,
+                PrimaryContactLastName,
+                DefaultCity,
+                DefaultStateProv,
+                postal_raw,
+                zip5,
+                zip_lat,
+                zip_lng,
+                distance_miles,
+                within_50,
+                within_75
+        )
+
+write_csv(family_distance_export, "family_distance_analysis.csv")
